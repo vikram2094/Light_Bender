@@ -2,6 +2,9 @@
 /// <reference types="vite/client" />
 import "./style.css";
 import "./home";
+import "./screens";
+import { hydrateIcons } from "./icons";
+import { glowStrength, equippedSkin, openView, closeView, vibrate } from "./screens";
 import { awardLevelReward, walletBalance } from "./wallet";
 
 type Direction = 0 | 1 | 2 | 3;
@@ -85,6 +88,9 @@ let specials: Special[] = [];
 let gateOpen = false;
 let teleporterExit: Point | null = null;
 let hitTarget = false;
+type HistoryStep = { kind: "mirror"; x: number; y: number } | { kind: "switch" };
+const history: HistoryStep[] = [];
+let levelsWorld = 0;
 
 let source: Point = { x: 0, y: 3 };
 let target: Point = { x: 6, y: 3 };
@@ -293,7 +299,6 @@ function makePuzzle(n: number) {
   const world = getWorld(n);
   $("worldLabel").textContent = world.name;
 
-  $("mirrorCount").textContent = String(mirrors.length);
 }
 
 function playTone(frequency: number, duration = 0.12) {
@@ -450,40 +455,39 @@ function checkAchievements() {
   if (changed) localStorage.setItem("lb-achievements", JSON.stringify(unlocked));
 }
 
-function openAchievements() {
-  const unlocked = unlockedAchievementIds();
-  let panel = document.getElementById("achievementPanel");
-  if (!panel) {
-    panel = document.createElement("div");
-    panel.id = "achievementPanel";
-    panel.className = "achievement-panel modal hidden";
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-modal", "true");
-    document.body.appendChild(panel);
-  }
-  const cards = achievements.map(item => {
-    const earned = unlocked.includes(item.id);
-    return `<article class="achievement-card ${earned ? "earned" : "locked"}"><span class="achievement-icon">${earned ? item.icon : "?"}</span><span><strong>${item.title}</strong><small>${item.description}</small></span><b>${earned ? "UNLOCKED" : "LOCKED"}</b></article>`;
-  }).join("");
-  panel.innerHTML = `<div class="achievement-card-shell"><div class="achievement-panel-head"><div><span class="eyebrow">YOUR REWARDS</span><h2>ACHIEVEMENTS</h2><p>${unlocked.length} / ${achievements.length} unlocked</p></div><button class="icon-btn" id="closeAchievements" aria-label="Close achievements">×</button></div><div class="achievement-list">${cards}</div></div>`;
-  panel.classList.remove("hidden");
-  panel.querySelector("#closeAchievements")?.addEventListener("click", () => panel?.classList.add("hidden"));
-  panel.addEventListener("click", event => { if (event.target === panel) panel?.classList.add("hidden"); }, { once: true });
-}
-
-function installAchievementButton() {
-  const actions = document.querySelector(".top-actions");
-  if (!actions || document.getElementById("achievementBtn")) return;
-  const button = document.createElement("button");
-  button.id = "achievementBtn";
-  button.className = "map-open-btn achievement-open-btn";
-  button.type = "button";
-  button.textContent = "BADGES";
-  button.addEventListener("click", openAchievements);
-  actions.insertBefore(button, actions.querySelector("#soundBtn"));
-}
+const PROGRESS: Record<string, () => [number, number]> = {
+  "ten-solves": () => [solvedCount(), 10],
+  "fifty-solves": () => [solvedCount(), 50],
+  "hundred-stars": () => [totalCampaignStars(), 100],
+  "all-worlds": () => [readStoredNumber("lb-level", 1), 81],
+  "light-master": () => [readStoredNumber("lb-level", 1), 100]
+};
 
 function createLevel() {
+  buildLevel(true);
+}
+
+function openAchievements() {
+  const unlocked = unlockedAchievementIds();
+  const list = $("achList");
+  list.innerHTML = achievements.map(item => {
+    const earned = unlocked.includes(item.id);
+    const progress = PROGRESS[item.id]?.();
+    const bar = !earned && progress
+      ? `<div class="track ach-progress"><div class="track-fill" style="width:${Math.min(100, progress[0] / progress[1] * 100)}%"></div></div><small>${Math.min(progress[0], progress[1])} / ${progress[1]}</small>`
+      : "";
+    return `<article class="ach-card ${earned ? "earned" : "locked"}">
+      <span class="ach-icon">${earned ? item.icon : '<span data-icon="lock" data-icon-size="24"></span>'}</span>
+      <div class="ach-body"><strong>${item.title}</strong><small>${item.description}</small>${bar}</div>
+      <span class="ach-state" data-icon="${earned ? "check" : "lock"}" data-icon-size="26"></span>
+    </article>`;
+  }).join("");
+  hydrateIcons(list);
+  $("achTotal").textContent = `Total Stars: ${totalCampaignStars()}`;
+  openView("achievements");
+}
+
+function buildLevel(showIntro: boolean) {
   document.body.classList.remove("level-entering");
   void document.body.offsetWidth;
   document.body.classList.add("level-entering");
@@ -500,16 +504,11 @@ function createLevel() {
   $("levelTitle").textContent = `LEVEL ${String(level).padStart(2, "0")}`;
   $("moves").textContent = "0";
 
-  const best = localStorage.getItem(`lb-best-${level}`);
-  $("bestMoves").textContent = best || "—";
-
-  $("soundBtn").textContent = soundEnabled ? "♫" : "♪";
-  $("progressFill").style.width = `${level}%`;
-  $("levelProgressValue").textContent = `LEVEL ${String(level).padStart(2, "0")} / 100`;
+  history.length = 0;
+  updateUndoButton();
   const savedStars = Math.max(0, Math.min(3, readStoredNumber(`lb-stars-${level}`, 0)));
   $("levelStars").textContent = `${"★".repeat(savedStars)}${"☆".repeat(3 - savedStars)}`;
 
-  $("nextBtn").toggleAttribute("disabled", true);
   $("modalNextBtn").toggleAttribute("disabled", level >= 100);
   $("modalNextBtn").textContent = level >= 100 ? "CAMPAIGN COMPLETE" : "NEXT LEVEL  →";
   $("message").textContent = "Rotate the mirrors to guide the laser into the crystal.";
@@ -518,7 +517,7 @@ function createLevel() {
 
   simulate();
   draw();
-  showWorldIntroduction(level);
+  if (showIntro) showWorldIntroduction(level);
 }
 
 function simulate() {
@@ -627,7 +626,6 @@ function simulate() {
 
     if (!previousBest || moves < previousBest) {
       localStorage.setItem(`lb-best-${level}`, String(moves));
-      $("bestMoves").textContent = String(moves);
     }
 
     $("earnedStars").textContent = "★ ".repeat(stars) + "☆ ".repeat(3 - stars);
@@ -636,26 +634,17 @@ function simulate() {
     playTone(660, 0.16);
     window.setTimeout(() => playTone(880, 0.22), 130);
 
-    $("nextBtn").removeAttribute("disabled");
     $("modalNextBtn").toggleAttribute("disabled", level >= 100);
     $("modalNextBtn").textContent = level >= 100 ? "CAMPAIGN COMPLETE" : "NEXT LEVEL  →";
     $("message").textContent = `Puzzle solved in ${moves} moves!`;
 
-    // Phase 2 — gold reward. Pays only for star counts not already paid.
+    // Gold reward: pays only for star counts not already paid.
     const reward = awardLevelReward(level, stars);
-    const winReward = document.getElementById("winReward");
-
-    if (winReward) {
-      if (reward > 0) {
-        winReward.textContent =
-          `+${reward} GOLD · WALLET ${walletBalance().toLocaleString()}`;
-        winReward.classList.remove("hidden");
-      } else {
-        winReward.classList.add("hidden");
-      }
-    }
-
+    $("winMoves").textContent = String(moves);
+    $("winBest").textContent = localStorage.getItem(`lb-best-${level}`) || String(moves);
+    $("winReward").textContent = `+${reward}`;
     $("winModal").classList.remove("hidden");
+    vibrate(40);
 
     // FIX: never downgrade unlocked progress when replaying old levels.
     const unlockedNow = Math.max(1, readStoredNumber("lb-level", 1));
@@ -688,14 +677,17 @@ function draw() {
   const c = s / SIZE;
   const theme = {
     ...getTheme(level),
-    skyA: "#F0E9FF",
-    skyB: "#FFF8FF",
-    tileA: "#FFFFFF",
-    tileB: "#F7F2FF",
+    skyA: "#1f3f85",
+    skyB: "#15295f",
+    tileA: "#2e56a9",
+    tileB: "#274b97",
     accent: "#39D9FF",
     beam: "#39D9FF",
-    wall: "#D9C9F4"
+    wall: "#6f8fcf"
   };
+  const skin = equippedSkin();
+  const glow = glowStrength();
+  updateUndoButton();
 
   ctx.clearRect(0, 0, s, s);
 
@@ -712,7 +704,7 @@ function draw() {
       roundedRect(x * c + 5, y * c + 5, c - 10, c - 10, 14);
       ctx.fill();
 
-      ctx.strokeStyle = "#DCCFF2";
+      ctx.strokeStyle = "#3f69bf";
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }
@@ -739,7 +731,7 @@ function draw() {
       ctx.strokeStyle = b.color || theme.beam;
       ctx.lineWidth = 10;
       ctx.shadowColor = b.color;
-      ctx.shadowBlur = 20;
+      ctx.shadowBlur = 20 * glow;
 
       ctx.beginPath();
       ctx.moveTo((a.x + 0.5) * c, (a.y + 0.5) * c);
@@ -792,14 +784,14 @@ function draw() {
   ctx.translate(tx, ty);
   ctx.rotate(Math.PI / 4);
   ctx.shadowColor = hitTarget ? "#ffe56c" : "#a76cff";
-  ctx.shadowBlur = hitTarget ? 34 : 18;
+  ctx.shadowBlur = (hitTarget ? 34 : 18) * glow;
   ctx.fillStyle = hitTarget ? "#FFD65A" : "#FF5CB8";
 
   roundedRect(-13, -13, 26, 26, 5);
   ctx.fill();
   ctx.restore();
 
-  ctx.fillStyle = "#796B91";
+  ctx.fillStyle = "#cfe0ff";
   ctx.font = "bold 11px system-ui";
   ctx.textAlign = "center";
   ctx.fillText("TARGET", tx, ty + 34);
@@ -892,19 +884,19 @@ function draw() {
     ctx.translate(mx, my);
 
     const mirrorFill = ctx.createLinearGradient(-18, -22, 18, 22);
-    mirrorFill.addColorStop(0, m.required ? "#FFFFFF" : "#F5F1FF");
-    mirrorFill.addColorStop(1, m.required ? "#D9F8FF" : "#E8E1F7");
+    mirrorFill.addColorStop(0, skin.frame[0]);
+    mirrorFill.addColorStop(1, skin.frame[1]);
     ctx.fillStyle = mirrorFill;
-    ctx.strokeStyle = m.required ? "#7C62D9" : "#B9AED0";
+    ctx.strokeStyle = skin.stroke;
     ctx.lineWidth = 2;
 
     roundedRect(-22, -22, 44, 44, 11);
     ctx.fill();
     ctx.stroke();
 
-    ctx.shadowColor = "#39D9FF";
-    ctx.shadowBlur = 15;
-    ctx.strokeStyle = "#39D9FF";
+    ctx.shadowColor = skin.bar;
+    ctx.shadowBlur = 15 * glow;
+    ctx.strokeStyle = skin.bar;
     ctx.lineWidth = 7;
     ctx.lineCap = "round";
 
@@ -942,115 +934,98 @@ function nextLevel() {
 
   level++;
   localStorage.setItem("lb-level", String(level));
-  installAchievementButton();
 createLevel();
 }
 
-function openLevelMap() {
-  const unlocked = Math.max(1, Math.min(100, readStoredNumber("lb-level", 1)));
+const WORLD_COLORS = [
+  { a: "#59c9ff", b: "#2a86f0", s: "#1a5fb6" },
+  { a: "#ff8fd0", b: "#e0408f", s: "#a81d68" },
+  { a: "#5fe4ff", b: "#14b0d8", s: "#0d7fa0" },
+  { a: "#ff9a7a", b: "#e8502f", s: "#a83317" },
+  { a: "#b595ff", b: "#7a4bff", s: "#4a22c9" }
+];
 
-  const host = $("worldSections");
-  host.innerHTML = "";
-
-  let totalStars = 0;
-
-  for (let i = 1; i <= 100; i++) {
-    totalStars += readStoredNumber(`lb-stars-${i}`, 0);
-  }
-
-  $("campaignProgress").textContent = `${unlocked} / 100 LEVELS UNLOCKED`;
-  $("campaignStars").textContent = `${totalStars} / 300 STARS`;
-
-  for (const world of worldBands) {
-    const section = document.createElement("section");
-    section.className = `world-section world-${getTheme(world.start).id}`;
-
-    const heading = document.createElement("div");
-    heading.className = "world-heading";
-
-    const title = document.createElement("strong");
-    title.textContent = world.name;
-
-    const tag = document.createElement("span");
-    tag.textContent = world.tag;
-
-    heading.append(title, tag);
-    section.append(heading);
-
-    let worldCompleted = 0;
-    let worldStars = 0;
-    for (let n = world.start; n <= world.end; n++) {
-      const earned = readStoredNumber(`lb-stars-${n}`, 0);
-      if (earned > 0) worldCompleted++;
-      worldStars += earned;
-    }
-
-    const progressWrap = document.createElement("div");
-    progressWrap.className = "world-progress-wrap";
-    const progressMeta = document.createElement("div");
-    progressMeta.className = "world-progress-meta";
-    progressMeta.innerHTML = `<span>${worldCompleted} / 20 COMPLETED</span><span>${worldStars} / 60 ★</span>`;
-    const progressTrack = document.createElement("div");
-    progressTrack.className = "world-progress-track";
-    const progressFill = document.createElement("div");
-    progressFill.className = "world-progress-fill";
-    progressFill.style.width = `${worldCompleted / 20 * 100}%`;
-    progressTrack.append(progressFill);
-    progressWrap.append(progressMeta, progressTrack);
-    section.append(progressWrap);
-
-    const grid = document.createElement("div");
-    grid.className = "level-grid";
-
-    for (let n = world.start; n <= world.end; n++) {
-      const btn = document.createElement("button");
-      btn.className = "level-tile";
-
-      const isUnlocked = n <= unlocked;
-      const stars = readStoredNumber(`lb-stars-${n}`, 0);
-
-      btn.disabled = !isUnlocked;
-      btn.classList.toggle("current", n === level);
-      btn.classList.toggle("completed", stars > 0);
-
-      btn.innerHTML =
-        `<span class="tile-number">${String(n).padStart(2, "0")}</span>` +
-        `<span class="tile-stars">${"★".repeat(stars)}${"☆".repeat(3 - stars)}</span>`;
-
-      btn.setAttribute(
-        "aria-label",
-        `Level ${n}${isUnlocked ? `, ${stars} stars` : ", locked"}`
-      );
-
-      if (isUnlocked) {
-        btn.addEventListener("click", () => {
-          level = n;
-          localStorage.setItem("lb-level", String(Math.max(unlocked, n)));
-          createLevel();
-          $("mapModal").classList.add("hidden");
-        });
-      }
-
-      grid.append(btn);
-    }
-
-    section.append(grid);
-    host.append(section);
-  }
-
-  $("mapModal").classList.remove("hidden");
+function worldShortName(i: number) {
+  return worldBands[i].name.split("· ")[1];
 }
 
-$("mapBtn").addEventListener("click", openLevelMap);
+function openLevelMap() {
+  levelsWorld = Math.floor((level - 1) / 20);
+  renderLevelMap();
+  openView("levels");
+}
 
-$("closeMapBtn").addEventListener("click", () =>
-  $("mapModal").classList.add("hidden")
-);
+function renderLevelMap() {
+  const unlocked = Math.max(1, Math.min(100, readStoredNumber("lb-level", 1)));
+  let totalStars = 0;
+  for (let i = 1; i <= 100; i++) totalStars += readStoredNumber(`lb-stars-${i}`, 0);
+  $("campaignProgress").textContent = `${unlocked} / 100 UNLOCKED`;
+  $("campaignStars").textContent = `★ ${totalStars} / 300`;
 
-$("mapModal").addEventListener("click", e => {
-  if (e.target === $("mapModal")) {
-    $("mapModal").classList.add("hidden");
+  $("worldTabs").innerHTML = worldBands.map((_, i) => {
+    const c = WORLD_COLORS[i];
+    return `<button type="button" class="world-tab" data-world="${i}" aria-selected="${i === levelsWorld}" style="--wa:${c.a};--wb:${c.b};--ws:${c.s}">${worldShortName(i)}<span class="world-tab-star">★</span></button>`;
+  }).join("");
+
+  const band = worldBands[levelsWorld];
+  const c = WORLD_COLORS[levelsWorld];
+  let done = 0;
+  for (let n = band.start; n <= band.end; n++) if (readStoredNumber(`lb-stars-${n}`, 0) > 0) done++;
+
+  $("worldTitle").textContent = band.name.replace("·", "–");
+  $("worldProgress").textContent = `★ ${done} / 20`;
+  $("worldPrev").toggleAttribute("disabled", levelsWorld === 0);
+  $("worldNext").toggleAttribute("disabled", levelsWorld === worldBands.length - 1);
+
+  const grid = $("levelGrid");
+  grid.innerHTML = "";
+  for (let n = band.start; n <= band.end; n++) {
+    const isUnlocked = n <= unlocked;
+    const stars = readStoredNumber(`lb-stars-${n}`, 0);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "level-tile" + (n === level ? " current" : "");
+    btn.disabled = !isUnlocked;
+    btn.dataset.level = String(n);
+    btn.style.setProperty("--wa", c.a);
+    btn.style.setProperty("--wb", c.b);
+    btn.style.setProperty("--ws", c.s);
+    btn.setAttribute("aria-label", `Level ${n}${isUnlocked ? `, ${stars} stars` : ", locked"}`);
+    btn.innerHTML = isUnlocked
+      ? `<span>${n}</span><span class="tile-stars">${"★".repeat(stars)}${"☆".repeat(3 - stars)}</span>`
+      : `<span class="tile-lock" data-icon="lock" data-icon-size="18"></span>`;
+    grid.append(btn);
   }
+  hydrateIcons(grid);
+}
+
+$("worldTabs").addEventListener("click", e => {
+  const tab = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-world]");
+  if (!tab) return;
+  levelsWorld = Number(tab.dataset.world);
+  renderLevelMap();
+});
+
+$("worldPrev").addEventListener("click", () => {
+  levelsWorld = Math.max(0, levelsWorld - 1);
+  renderLevelMap();
+});
+
+$("worldNext").addEventListener("click", () => {
+  levelsWorld = Math.min(worldBands.length - 1, levelsWorld + 1);
+  renderLevelMap();
+});
+
+$("levelGrid").addEventListener("click", e => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-level]");
+  if (!btn || btn.disabled) return;
+  const n = Number(btn.dataset.level);
+  const unlockedNow = readStoredNumber("lb-level", 1);
+  level = n;
+  localStorage.setItem("lb-level", String(Math.max(unlockedNow, n)));
+  document.dispatchEvent(new CustomEvent("lb:hide-home"));
+  createLevel();
+  closeView("levels");
 });
 
 canvas.addEventListener("pointerdown", e => {
@@ -1067,6 +1042,7 @@ canvas.addEventListener("pointerdown", e => {
 
   if (special?.kind === "switch") {
     gateOpen = !gateOpen;
+    history.push({ kind: "switch" });
     moves++;
 
     playTone(gateOpen ? 620 : 320, 0.1);
@@ -1085,6 +1061,7 @@ canvas.addEventListener("pointerdown", e => {
 
   selectedCell = { x: gx, y: gy };
   m.slash = !m.slash;
+  history.push({ kind: "mirror", x: gx, y: gy });
   moves++;
 
   playTone(420, 0.07);
@@ -1096,15 +1073,8 @@ canvas.addEventListener("pointerdown", e => {
 });
 
 $("resetBtn").addEventListener("click", createLevel);
-$("nextBtn").addEventListener("click", nextLevel);
 $("modalNextBtn").addEventListener("click", nextLevel);
 
-$("backBtn").addEventListener("click", () => {
-  if (level > 1) {
-    level--;
-    createLevel();
-  }
-});
 
 $("hintBtn").addEventListener("click", () => {
   hintVisible = true;
@@ -1119,6 +1089,9 @@ $("pauseBtn").addEventListener("click", () => {
 });
 
 $("resumeBtn").addEventListener("click", () => $("pauseModal").classList.add("hidden"));
+$("pauseResumeBtn").addEventListener("click", () => $("pauseModal").classList.add("hidden"));
+$("pauseBtn2").addEventListener("click", () => $("pauseBtn").click());
+$("undoBtn").addEventListener("click", undoMove);
 $("pauseRestartBtn").addEventListener("click", () => {
   $("pauseModal").classList.add("hidden");
   createLevel();
@@ -1133,29 +1106,47 @@ $("pauseSettingsBtn").addEventListener("click", () => {
 });
 $("pauseHomeBtn").addEventListener("click", () => {
   $("pauseModal").classList.add("hidden");
-  $("homeBtn").click();
+  document.dispatchEvent(new CustomEvent("lb:show-home"));
 });
 $("replayBtn").addEventListener("click", createLevel);
-$("winMapBtn").addEventListener("click", () => {
-  $("winModal").classList.add("hidden");
-  openLevelMap();
-});
-
-$("soundBtn").addEventListener("click", () => {
-  soundEnabled = !soundEnabled;
-  localStorage.setItem("lb-sound", soundEnabled ? "on" : "off");
-  $("soundBtn").textContent = soundEnabled ? "♫" : "♪";
-
-  if (soundEnabled) playTone(520, 0.1);
-});
 
 document.addEventListener("lb:sound-changed", event => {
   soundEnabled = (event as CustomEvent<boolean>).detail;
-  $("soundBtn").textContent = soundEnabled ? "♫" : "♪";
 });
 
-installAchievementButton();
-createLevel();
+document.addEventListener("lb:skin-changed", () => draw());
+document.addEventListener("lb:open-levels", openLevelMap);
+
+buildLevel(false);
+
+/* ---------------- undo ---------------- */
+
+function updateUndoButton() {
+  const btn = document.getElementById("undoBtn") as HTMLButtonElement | null;
+  if (btn) btn.disabled = solved || history.length === 0;
+}
+
+function undoMove() {
+  const last = history.pop();
+  if (!last || solved) {
+    updateUndoButton();
+    return;
+  }
+  if (last.kind === "switch") {
+    gateOpen = !gateOpen;
+  } else {
+    const m = mirrors.find(v => v.x === last.x && v.y === last.y);
+    if (m) m.slash = !m.slash;
+    selectedCell = { x: last.x, y: last.y };
+  }
+  moves = Math.max(0, moves - 1);
+  hintVisible = false;
+  $("moves").textContent = String(moves);
+  $("message").textContent = "Move undone.";
+  simulate();
+  draw();
+  updateUndoButton();
+}
 
 /* ---------------- events from the home screen (src/home.ts) ------- */
 
@@ -1173,6 +1164,4 @@ document.addEventListener("lb:play-level", event => {
 // Home "BADGES" tile opens the achievements panel above the home screen.
 document.addEventListener("lb:open-achievements", () => {
   openAchievements();
-  const panel = document.getElementById("achievementPanel");
-  if (panel) panel.style.zIndex = "10000";
 });
